@@ -27,7 +27,7 @@
  * and every copy of it.
  */
 
-import { readFileSync, statSync, readdirSync } from 'node:fs';
+import { readFileSync, statSync, readdirSync, readlinkSync, lstatSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, basename, extname, relative, resolve, sep } from 'node:path';
 
@@ -57,7 +57,19 @@ const IOCS = [
   ['/0x/', 'clb'],
   ['verify-', 'human/'],
   ['run_', 'loader'],
+  // Base64 prefix of an http(s) URL, and a later loader's campaign id.
+  // Fragments so this file does not contain the literals it hunts.
+  ['aHR0', 'c'],
+  ['wojiech', '3487'],
 ].map((parts) => parts.join(''));
+
+/**
+ * Obfuscators write an always-true loop as while + a boolean array literal.
+ * Assembled so the literal never appears in this file.
+ */
+const OPAQUE_TRUE_LOOP = new RegExp(
+  ['while', '\\s*\\(\\s*', '!', '!', '\\s*\\[\\s*\\]\\s*\\)'].join('')
+);
 
 /* ------------------------------------------------------------------ *
  * Tier 2: fatal inside build-config files only
@@ -68,9 +80,11 @@ const IOCS = [
  * keep the signal clean.
  * ------------------------------------------------------------------ */
 const BEHAVIOUR = [
+  [/eval\s*\(/, 'eval()'],
   [/eval\s*\(\s*await/, 'eval() of an awaited (network-sourced) value'],
   [/await\s+eval\s*\(/, 'await eval()'],
   [/new\s+Function\s*\(/, 'new Function() constructor'],
+  [/atob\s*\(\s*process\s*\.\s*env\b/, 'atob(process.env)'],
   [/spawn\s*\(\s*['"]node['"]\s*,\s*\[\s*['"]-e['"]/, "spawn('node', ['-e', ...])"],
   [/detached\s*:\s*(!0|true)/, 'detached child process'],
   [/charCodeAt\s*\(\s*\w+\s*%\s*\w+\s*\)/, 'XOR-decode loop'],
@@ -94,6 +108,7 @@ const BEHAVIOUR = [
  * ------------------------------------------------------------------ */
 const AUTORUN = [
   [/"runOn"\s*:\s*"folderOpen"/, 'task runs automatically on folder open'],
+  [/runOn\s*:\s*["']folderOpen["']/, 'runOn: folderOpen'],
   [/"runOptions"[\s\S]{0,300}?folderOpen/, 'runOptions requests folderOpen'],
 ];
 
@@ -109,9 +124,11 @@ const INTERPRETER_ON_ASSET =
   /\b(?:node|nodejs|python3?|ruby|perl|sh|bash|zsh|deno|bun|osascript)\s+[^"'\n;|&]{0,120}?\.(?:woff2?|ttf|otf|eot|png|jpe?g|gif|ico|svg|mp4|webp|bmp|tiff?)\b/i;
 
 const CONFIG_RE =
-  /^(babel|metro|vite|tailwind|postcss|jest|next|rollup|webpack|svelte|nuxt|vue|astro|craco|karma|cypress|playwright)\.config\.(js|cjs|mjs|ts|mts|cts)$/;
+  /^(babel|metro|vite|tailwind|postcss|eslint|jest|next|rollup|webpack|svelte|nuxt|vue|astro|craco|karma|cypress|playwright)\.config\.(js|cjs|mjs|ts|mts|cts)$/;
 const CONFIG_EXTRA = new Set([
   '.eslintrc.js',
+  '.eslintrc.cjs',
+  '.eslintrc.mjs',
   '.prettierrc.js',
   '.babelrc.js',
   'jest.setup.js',
@@ -177,6 +194,7 @@ const TEXT_EXT = new Set([
   '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts',
   '.json', '.py', '.sh', '.bash', '.zsh', '.rb', '.go', '.rs',
   '.yml', '.yaml', '.html', '.htm', '.css', '.scss', '.md', '.svg',
+  '.ini',
 ]);
 
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -187,13 +205,179 @@ function checkMagic(buf, ext) {
   return expected.some((sig) => sig.every((b, i) => buf[i] === b));
 }
 
+function looksLikeText(buf) {
+  const sample = buf.subarray(0, Math.min(buf.length, 4096));
+  if (sample.length === 0) return false;
+  let printable = 0;
+  for (const c of sample) {
+    if (c === 9 || c === 10 || c === 13 || (c >= 32 && c < 127)) printable++;
+  }
+  return printable / sample.length >= 0.95;
+}
+
+const SAFE_NODE_EXT = /\.(?:js|mjs|cjs)$/;
+const NODE_VALUE_FLAGS = new Set([
+  '-r', '--require',
+  '--import',
+  '--loader', '--experimental-loader',
+  '--env-file',
+  '-e', '--eval',
+  '-p', '--print',
+  '--watch-path',
+  '--test-reporter',
+  '--test-reporter-destination',
+]);
+const NODE_CODE_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+
+function splitShellCommands(script) {
+  const parts = [];
+  let cur = '';
+  let quote = '';
+  for (let i = 0; i < script.length; i++) {
+    const c = script[i];
+    if (quote) {
+      cur += c;
+      if (c === quote && script[i - 1] !== '\\') quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      cur += c;
+      continue;
+    }
+    if (c === '\n' || c === ';') {
+      if (cur.trim()) parts.push(cur);
+      cur = '';
+      continue;
+    }
+    if ((c === '&' && script[i + 1] === '&') || (c === '|' && script[i + 1] === '|') || c === '|') {
+      if (cur.trim()) parts.push(cur);
+      cur = '';
+      if (script[i + 1] === c) i++;
+      continue;
+    }
+    cur += c;
+  }
+  if (cur.trim()) parts.push(cur);
+  return parts;
+}
+
+function shellTokens(command) {
+  const tokens = [];
+  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(command))) tokens.push(m[1] ?? m[2] ?? m[3]);
+  return tokens;
+}
+
+function isConcreteUnsafeNodeFile(token) {
+  if (!token || token.startsWith('-') || token.startsWith('$') || token.includes('*') || token.includes('${')) {
+    return false;
+  }
+  return !SAFE_NODE_EXT.test(token.replace(/\\/g, '/').split('?')[0]);
+}
+
+function badNodeEntrypoints(script) {
+  const bad = [];
+  for (const command of splitShellCommands(script)) {
+    const tokens = shellTokens(command);
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i] !== 'node' && tokens[i] !== 'nodejs') continue;
+      for (let j = i + 1; j < tokens.length; j++) {
+        const token = tokens[j];
+        if (token.startsWith('-')) {
+          const eq = token.indexOf('=');
+          const name = eq === -1 ? token : token.slice(0, eq);
+          if (NODE_VALUE_FLAGS.has(name)) {
+            const inline = eq === -1 ? null : token.slice(eq + 1);
+            const value = inline ?? tokens[j + 1];
+            if (inline == null && j + 1 < tokens.length) j++;
+            if (value && !NODE_CODE_FLAGS.has(name) && isConcreteUnsafeNodeFile(value)) bad.push(value);
+          }
+          continue;
+        }
+        if (isConcreteUnsafeNodeFile(token)) bad.push(token);
+        break;
+      }
+    }
+  }
+  return bad;
+}
+
+function scanPackageScripts(text) {
+  const out = [];
+  let scripts;
+  try {
+    scripts = JSON.parse(text).scripts;
+  } catch {
+    return out;
+  }
+  if (!scripts || typeof scripts !== 'object') return out;
+  for (const [name, body] of Object.entries(scripts)) {
+    if (typeof body !== 'string') continue;
+    for (const target of badNodeEntrypoints(body)) {
+      const bareInit = /^(?:\.\/)?init$/.test(target) || target.endsWith('/init');
+      out.push(
+        bareInit
+          ? `npm script ${name} runs the extensionless init entrypoint`
+          : `npm script ${name} runs node on a non-.js/.mjs/.cjs file (${target})`
+      );
+    }
+  }
+  return out;
+}
+
+function pathHasNodeModules(value) {
+  return value.split(/[/\\]/).filter(Boolean).includes('node_modules');
+}
+
+/** Git-tracked symlinks (mode 120000) whose path or target touches node_modules. */
+function committedNodeModuleSymlinks() {
+  const found = [];
+  let raw;
+  try {
+    raw = execFileSync('git', ['ls-files', '-s', '-z'], { cwd: ROOT, encoding: 'utf8' });
+  } catch {
+    return found;
+  }
+  for (const rec of raw.split('\0')) {
+    if (!rec) continue;
+    const tab = rec.indexOf('\t');
+    if (tab < 0) continue;
+    const meta = rec.slice(0, tab);
+    if (!meta.startsWith('120000')) continue;
+    const path = rec.slice(tab + 1);
+    const hash = meta.split(/\s+/)[1];
+    let target = '';
+    try {
+      target = readlinkSync(join(ROOT, path));
+    } catch {
+      try {
+        target = execFileSync('git', ['cat-file', '-p', hash], { cwd: ROOT, encoding: 'utf8' }).replace(/\n$/, '');
+      } catch {
+        target = '';
+      }
+    }
+    if (pathHasNodeModules(path) || pathHasNodeModules(target)) {
+      found.push([path, `committed symlink involves node_modules (-> ${target || 'unresolved'})`]);
+    }
+  }
+  return found;
+}
+
 function scanFile(abs) {
   const out = [];
   let buf;
+  let st;
   try {
-    const st = statSync(abs);
-    if (!st.isFile() || st.size === 0) return out;
-    if (st.size > MAX_BYTES) return out;
+    st = lstatSync(abs);
+  } catch {
+    return out;
+  }
+  // Never follow a symlink. Committed node_modules links are reported separately.
+  if (st.isSymbolicLink() || !st.isFile() || st.size === 0) return out;
+  if (st.size > MAX_BYTES) return out;
+  try {
     buf = readFileSync(abs);
   } catch {
     return out;
@@ -226,15 +410,22 @@ function scanFile(abs) {
   } catch {
     return out;
   }
-  // Only inspect as text when it plausibly is text.
-  if (!BINARY_EXT.has(ext) && !TEXT_EXT.has(ext) && ext !== '') return out;
+  // Unknown extensions still get scanned when the bytes are text, so a
+  // payload dropped as `.ini` (or any other non-source suffix) is not skipped.
+  const knownText = BINARY_EXT.has(ext) || TEXT_EXT.has(ext) || ext === '' || isConfig(abs);
+  if (!knownText && !looksLikeText(buf)) return out;
 
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
     if (PADDING.test(lines[i])) {
       const col = lines[i].search(/[ \t]{80,}\S/) + 1;
-      out.push(`line ${i + 1}: code hidden behind a long whitespace run (column ~${col})`);
+      const where = isConfig(abs) ? 'config line' : 'line';
+      out.push(`${where} ${i + 1}: code hidden behind a long whitespace run (column ~${col})`);
     }
+  }
+
+  if (OPAQUE_TRUE_LOOP.test(text)) {
+    out.push('obfuscated always-true loop');
   }
 
   for (const ioc of IOCS) {
@@ -261,10 +452,18 @@ function scanFile(abs) {
     }
   }
 
+  if (/\/\.vscode\//.test(norm) && /allowAutomaticTasks/.test(text)) {
+    out.push('allowAutomaticTasks is set in .vscode');
+  }
+
   // Generic in every file: nothing legitimate executes a font or an image.
   const asset = text.match(INTERPRETER_ON_ASSET);
   if (asset) {
     out.push(`an interpreter is invoked on a binary asset: ${asset[0].trim().slice(0, 80)}`);
+  }
+
+  if (basename(abs) === 'package.json') {
+    out.push(...scanPackageScripts(text));
   }
 
   return out;
@@ -334,13 +533,23 @@ if (args.includes('--staged')) {
 targets = targets.filter((t) => resolve(t) !== selfPath);
 
 let flagged = 0;
+const reported = new Set();
 for (const f of targets) {
   const findings = scanFile(f);
   if (findings.length) {
     flagged++;
-    console.error(`\n✗ ${relative(ROOT, f) || f}`);
+    const rel = relative(ROOT, f) || f;
+    reported.add(rel.split(sep).join('/'));
+    console.error(`\n✗ ${rel}`);
     for (const d of findings) console.error(`    ${d}`);
   }
+}
+
+for (const [path, detail] of committedNodeModuleSymlinks()) {
+  if (reported.has(path)) continue;
+  flagged++;
+  console.error(`\n✗ ${path}`);
+  console.error(`    ${detail}`);
 }
 
 if (flagged) {
